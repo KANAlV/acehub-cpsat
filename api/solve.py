@@ -10,7 +10,7 @@ MAX_ENTRIES = 400
 MAX_CANDIDATES = 30_000
 MAX_CANDIDATES_PER_ENTRY = 128
 MAX_REQUEST_BYTES = 4 * 1024 * 1024
-MAX_SOLVE_SECONDS = 8
+MAX_SOLVE_SECONDS = 30
 DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday")
 
 
