@@ -1,46 +1,247 @@
+import hmac
 import json
+import os
 
 from ortools.sat.python import cp_model
 
 
-def app(environ, start_response):
-    if environ.get("REQUEST_METHOD") != "GET":
-        body = json.dumps({"error": "Method not allowed"}).encode("utf-8")
-        start_response(
-            "405 Method Not Allowed",
-            [
-                ("Content-Type", "application/json"),
-                ("Content-Length", str(len(body))),
-                ("Allow", "GET"),
-            ],
-        )
-        return [body]
+API_VERSION = 1
+MAX_ENTRIES = 400
+MAX_CANDIDATES = 30_000
+MAX_CANDIDATES_PER_ENTRY = 128
+MAX_REQUEST_BYTES = 4 * 1024 * 1024
+MAX_SOLVE_SECONDS = 8
+DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday")
 
+
+class RequestError(ValueError):
+    pass
+
+
+def _validate_request(payload):
+    if not isinstance(payload, dict) or payload.get("version") != API_VERSION:
+        raise RequestError("Unsupported request version.")
+
+    entries = payload.get("entries")
+    if not isinstance(entries, list) or not entries or len(entries) > MAX_ENTRIES:
+        raise RequestError("Invalid number of schedule entries.")
+
+    seen_ids = set()
+    candidate_count = 0
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise RequestError("Invalid schedule entry.")
+
+        entry_id = entry.get("id")
+        if (
+            not isinstance(entry_id, str)
+            or not entry_id
+            or len(entry_id) > 256
+            or entry_id in seen_ids
+        ):
+            raise RequestError("Schedule entry IDs must be unique non-empty strings.")
+        seen_ids.add(entry_id)
+
+        for field in ("sectionCode", "subjectId"):
+            value = entry.get(field)
+            if not isinstance(value, str) or not value or len(value) > 128:
+                raise RequestError(f"Invalid {field}.")
+
+        teacher_id = entry.get("teacherId")
+        if teacher_id is not None and (
+            not isinstance(teacher_id, str) or not teacher_id or len(teacher_id) > 128
+        ):
+            raise RequestError("Invalid teacherId.")
+
+        duration = entry.get("durationMinutes")
+        if (
+            not isinstance(duration, int)
+            or isinstance(duration, bool)
+            or duration < 30
+            or duration > 240
+            or duration % 30 != 0
+        ):
+            raise RequestError("Invalid durationMinutes.")
+
+        candidates = entry.get("candidates")
+        if (
+            not isinstance(candidates, list)
+            or not candidates
+            or len(candidates) > MAX_CANDIDATES_PER_ENTRY
+        ):
+            raise RequestError("Each schedule entry must have valid placement candidates.")
+
+        seen_candidates = set()
+        for candidate in candidates:
+            if not isinstance(candidate, dict):
+                raise RequestError("Invalid placement candidate.")
+            day = candidate.get("day")
+            start_minute = candidate.get("startMinute")
+            room_id = candidate.get("roomId")
+            room_name = candidate.get("roomName")
+            penalty = candidate.get("penalty")
+            if (
+                day not in DAYS
+                or not isinstance(start_minute, int)
+                or isinstance(start_minute, bool)
+                or start_minute < 7 * 60
+                or start_minute + duration > 22 * 60
+                or start_minute % 30 != 0
+                or (
+                    room_id is not None
+                    and (not isinstance(room_id, str) or not room_id or len(room_id) > 128)
+                )
+                or not isinstance(room_name, str)
+                or len(room_name) > 256
+                or not isinstance(penalty, int)
+                or isinstance(penalty, bool)
+                or penalty < 0
+                or penalty > 1_000_000
+            ):
+                raise RequestError("Invalid placement candidate fields.")
+
+            candidate_key = (day, start_minute, room_id)
+            if candidate_key in seen_candidates:
+                raise RequestError("Duplicate placement candidate.")
+            seen_candidates.add(candidate_key)
+
+        candidate_count += len(candidates)
+    if candidate_count > MAX_CANDIDATES:
+        raise RequestError("The request exceeds the candidate limit.")
+
+    return entries
+
+
+def _solve(payload):
+    entries = _validate_request(payload)
     model = cp_model.CpModel()
-    x = model.new_int_var(0, 10, "x")
-    y = model.new_int_var(0, 10, "y")
-    model.add(x + y == 10)
-    model.maximize(x + 2 * y)
+    intervals_by_section = {}
+    intervals_by_teacher = {}
+    intervals_by_room = {}
+    candidate_literals = {}
+    objective_terms = []
 
+    for entry_index, entry in enumerate(entries):
+        literals = []
+        duration = entry["durationMinutes"]
+        for candidate_index, candidate in enumerate(entry["candidates"]):
+            literal = model.new_bool_var(f"e{entry_index}_c{candidate_index}")
+            absolute_start = DAYS.index(candidate["day"]) * 24 * 60 + candidate["startMinute"]
+            interval = model.new_optional_fixed_size_interval_var(
+                absolute_start,
+                duration,
+                literal,
+                f"i{entry_index}_c{candidate_index}",
+            )
+            intervals_by_section.setdefault(entry["sectionCode"], []).append(interval)
+            if entry["teacherId"]:
+                intervals_by_teacher.setdefault(entry["teacherId"], []).append(interval)
+            if candidate["roomId"]:
+                intervals_by_room.setdefault(candidate["roomId"], []).append(interval)
+            literals.append(literal)
+            objective_terms.append(candidate["penalty"] * literal)
+            candidate_literals[(entry_index, candidate_index)] = literal
+        model.add_exactly_one(literals)
+
+    for resource_intervals in (
+        *intervals_by_section.values(),
+        *intervals_by_teacher.values(),
+        *intervals_by_room.values(),
+    ):
+        model.add_no_overlap(resource_intervals)
+
+    model.minimize(sum(objective_terms))
     solver = cp_model.CpSolver()
+    solver.parameters.max_time_in_seconds = MAX_SOLVE_SECONDS
+    solver.parameters.num_search_workers = 8
+    solver.parameters.random_seed = 17
     status = solver.solve(model)
+    status_name = solver.status_name(status)
     if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-        body = json.dumps({"error": "CP-SAT did not find a solution"}).encode("utf-8")
-        start_response(
-            "500 Internal Server Error",
-            [("Content-Type", "application/json"), ("Content-Length", str(len(body)))],
-        )
-        return [body]
+        return 409, {
+            "version": API_VERSION,
+            "status": status_name,
+            "assignments": [],
+        }
 
-    result = {
-        "status": solver.status_name(status),
-        "x": solver.value(x),
-        "y": solver.value(y),
+    assignments = []
+    for entry_index, entry in enumerate(entries):
+        for candidate_index, candidate in enumerate(entry["candidates"]):
+            if solver.value(candidate_literals[(entry_index, candidate_index)]):
+                assignments.append({"id": entry["id"], **candidate})
+                break
+
+    return 200, {
+        "version": API_VERSION,
+        "status": status_name,
+        "assignments": assignments,
         "objective": solver.objective_value,
     }
-    body = json.dumps(result).encode("utf-8")
-    start_response(
-        "200 OK",
-        [("Content-Type", "application/json"), ("Content-Length", str(len(body)))],
-    )
+
+
+def _respond(start_response, status, payload, extra_headers=()):
+    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    status_text = {
+        200: "200 OK",
+        400: "400 Bad Request",
+        401: "401 Unauthorized",
+        405: "405 Method Not Allowed",
+        409: "409 Conflict",
+        411: "411 Length Required",
+        413: "413 Payload Too Large",
+        503: "503 Service Unavailable",
+    }[status]
+    headers = [
+        ("Content-Type", "application/json; charset=utf-8"),
+        ("Content-Length", str(len(body))),
+        ("Cache-Control", "no-store"),
+        *extra_headers,
+    ]
+    start_response(status_text, headers)
     return [body]
+
+
+def app(environ, start_response):
+    method = environ.get("REQUEST_METHOD", "")
+    if method == "GET":
+        return _respond(
+            start_response,
+            200,
+            {"service": "cp-sat-scheduler", "status": "ready", "version": API_VERSION},
+        )
+    if method != "POST":
+        return _respond(
+            start_response,
+            405,
+            {"error": "Method not allowed."},
+            (("Allow", "GET, POST"),),
+        )
+
+    expected_token = os.environ.get("CP_SAT_API_TOKEN", "")
+    if not expected_token:
+        return _respond(start_response, 503, {"error": "Solver authentication is not configured."})
+    authorization = environ.get("HTTP_AUTHORIZATION", "")
+    if not authorization.startswith("Bearer "):
+        return _respond(start_response, 401, {"error": "Unauthorized."})
+    supplied_token = authorization.removeprefix("Bearer ")
+    if not hmac.compare_digest(supplied_token, expected_token):
+        return _respond(start_response, 401, {"error": "Unauthorized."})
+
+    try:
+        content_length = int(environ.get("CONTENT_LENGTH", ""))
+    except (TypeError, ValueError):
+        return _respond(start_response, 411, {"error": "Content-Length is required."})
+    if content_length <= 0:
+        return _respond(start_response, 400, {"error": "Request body is required."})
+    if content_length > MAX_REQUEST_BYTES:
+        return _respond(start_response, 413, {"error": "Request body is too large."})
+
+    try:
+        raw_body = environ["wsgi.input"].read(content_length)
+        payload = json.loads(raw_body)
+        status, response = _solve(payload)
+        return _respond(start_response, status, response)
+    except (UnicodeDecodeError, json.JSONDecodeError, RequestError) as error:
+        return _respond(start_response, 400, {"error": str(error)})
+    except Exception:
+        return _respond(start_response, 503, {"error": "CP-SAT could not complete the request."})
