@@ -1,9 +1,14 @@
 import hmac
 import json
+import logging
 import os
+import time
 
 from ortools.sat.python import cp_model
 
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 API_VERSION = 1
 MAX_ENTRIES = 400
@@ -109,11 +114,76 @@ def _validate_request(payload):
     if candidate_count > MAX_CANDIDATES:
         raise RequestError("The request exceeds the candidate limit.")
 
+    _validate_teacher_availability(payload, entries)
     return entries
+
+
+def _validate_teacher_availability(payload, entries):
+    availability = payload.get("teacherAvailability", {})
+    if not isinstance(availability, dict):
+        raise RequestError("Invalid teacherAvailability.")
+
+    teacher_ids = {entry["teacherId"] for entry in entries if entry["teacherId"]}
+    if teacher_ids != set(availability):
+        raise RequestError("Teacher availability must be provided for every assigned teacher.")
+
+    for teacher_id, windows in availability.items():
+        if (
+            not isinstance(teacher_id, str)
+            or not teacher_id
+            or not isinstance(windows, list)
+            or not windows
+            or len(windows) > 64
+        ):
+            raise RequestError("Invalid teacher availability windows.")
+
+        for window in windows:
+            if not isinstance(window, dict):
+                raise RequestError("Invalid teacher availability window.")
+            days = window.get("days")
+            start_minute = window.get("startMinutes")
+            end_minute = window.get("endMinutes")
+            if (
+                not isinstance(days, list)
+                or not days
+                or len(days) > len(DAYS)
+                or any(not isinstance(day, str) or day not in DAYS for day in days)
+                or len(set(days)) != len(days)
+                or not isinstance(start_minute, int)
+                or isinstance(start_minute, bool)
+                or start_minute < 0
+                or start_minute >= 24 * 60
+                or not isinstance(end_minute, int)
+                or isinstance(end_minute, bool)
+                or end_minute <= start_minute
+                or end_minute > 24 * 60
+            ):
+                raise RequestError("Invalid teacher availability window fields.")
+
+    return availability
+
+
+def _candidate_is_within_availability(availability_windows, candidate, duration):
+    start_minute = candidate["startMinute"]
+    end_minute = start_minute + duration
+    return any(
+        candidate["day"] in window["days"]
+        and start_minute >= window["startMinutes"]
+        and end_minute <= window["endMinutes"]
+        for window in availability_windows
+    )
 
 
 def _solve(payload):
     entries = _validate_request(payload)
+    teacher_availability = _validate_teacher_availability(payload, entries)
+    candidate_count = sum(len(entry["candidates"]) for entry in entries)
+    logger.info(
+        "CP-SAT solve started: entries=%d candidates=%d max_time_seconds=%d",
+        len(entries),
+        candidate_count,
+        MAX_SOLVE_SECONDS,
+    )
     model = cp_model.CpModel()
     intervals_by_section = {}
     intervals_by_teacher = {}
@@ -126,6 +196,10 @@ def _solve(payload):
         duration = entry["durationMinutes"]
         for candidate_index, candidate in enumerate(entry["candidates"]):
             literal = model.new_bool_var(f"e{entry_index}_c{candidate_index}")
+            if entry["teacherId"] and not _candidate_is_within_availability(
+                teacher_availability[entry["teacherId"]], candidate, duration
+            ):
+                model.add(literal == 0)
             absolute_start = DAYS.index(candidate["day"]) * 24 * 60 + candidate["startMinute"]
             interval = model.new_optional_fixed_size_interval_var(
                 absolute_start,
@@ -155,9 +229,19 @@ def _solve(payload):
     solver.parameters.max_time_in_seconds = MAX_SOLVE_SECONDS
     solver.parameters.num_search_workers = 8
     solver.parameters.random_seed = 17
+    solve_started = time.monotonic()
     status = solver.solve(model)
+    elapsed_seconds = time.monotonic() - solve_started
     status_name = solver.status_name(status)
+    logger.info(
+        "CP-SAT solve finished: status=%s elapsed_seconds=%.3f branches=%d conflicts=%d",
+        status_name,
+        elapsed_seconds,
+        solver.num_branches,
+        solver.num_conflicts,
+    )
     if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+        logger.warning("CP-SAT solve returned no schedule: status=%s", status_name)
         return 409, {
             "version": API_VERSION,
             "status": status_name,
@@ -242,6 +326,8 @@ def app(environ, start_response):
         status, response = _solve(payload)
         return _respond(start_response, status, response)
     except (UnicodeDecodeError, json.JSONDecodeError, RequestError) as error:
+        logger.warning("Invalid CP-SAT request: %s", error)
         return _respond(start_response, 400, {"error": str(error)})
     except Exception:
+        logger.exception("CP-SAT request failed unexpectedly")
         return _respond(start_response, 503, {"error": "CP-SAT could not complete the request."})
