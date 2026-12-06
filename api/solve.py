@@ -174,6 +174,15 @@ def _candidate_is_within_availability(availability_windows, candidate, duration)
     )
 
 
+def _resource_group_summary(resource_groups):
+    group_sizes = [len(intervals) for intervals in resource_groups.values()]
+    return {
+        "groups": len(group_sizes),
+        "candidateIntervals": sum(group_sizes),
+        "largestGroup": max(group_sizes, default=0),
+    }
+
+
 def _solve(payload):
     entries = _validate_request(payload)
     teacher_availability = _validate_teacher_availability(payload, entries)
@@ -190,9 +199,12 @@ def _solve(payload):
     intervals_by_room = {}
     candidate_literals = {}
     objective_terms = []
+    availability_filtered_candidate_count = 0
+    entry_candidate_diagnostics = []
 
     for entry_index, entry in enumerate(entries):
         literals = []
+        available_candidate_count = 0
         duration = entry["durationMinutes"]
         for candidate_index, candidate in enumerate(entry["candidates"]):
             literal = model.new_bool_var(f"e{entry_index}_c{candidate_index}")
@@ -200,6 +212,9 @@ def _solve(payload):
                 teacher_availability[entry["teacherId"]], candidate, duration
             ):
                 model.add(literal == 0)
+                availability_filtered_candidate_count += 1
+            else:
+                available_candidate_count += 1
             absolute_start = DAYS.index(candidate["day"]) * 24 * 60 + candidate["startMinute"]
             interval = model.new_optional_fixed_size_interval_var(
                 absolute_start,
@@ -216,6 +231,15 @@ def _solve(payload):
             objective_terms.append(candidate["penalty"] * literal)
             candidate_literals[(entry_index, candidate_index)] = literal
         model.add_exactly_one(literals)
+        entry_candidate_diagnostics.append(
+            {
+                "id": entry["id"],
+                "sectionCode": entry["sectionCode"],
+                "subjectId": entry["subjectId"],
+                "candidateCount": len(entry["candidates"]),
+                "availableCandidates": available_candidate_count,
+            }
+        )
 
     for resource_intervals in (
         *intervals_by_section.values(),
@@ -242,6 +266,31 @@ def _solve(payload):
     )
     if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         logger.warning("CP-SAT solve returned no schedule: status=%s", status_name)
+        zero_candidate_entries = [
+            item for item in entry_candidate_diagnostics if item["availableCandidates"] == 0
+        ]
+        most_constrained_entries = sorted(
+            entry_candidate_diagnostics,
+            key=lambda item: item["availableCandidates"],
+        )[:10]
+        diagnostics = {
+            "entries": len(entries),
+            "candidates": candidate_count,
+            "availabilityFilteredCandidates": availability_filtered_candidate_count,
+            "zeroEligibleEntryCount": len(zero_candidate_entries),
+            "zeroEligibleEntries": zero_candidate_entries[:10],
+            "mostConstrainedEntries": most_constrained_entries,
+            "resourceGroups": {
+                "sections": _resource_group_summary(intervals_by_section),
+                "teachers": _resource_group_summary(intervals_by_teacher),
+                "rooms": _resource_group_summary(intervals_by_room),
+            },
+        }
+        logger.warning(
+            "CP-SAT solve diagnostics: %s",
+            json.dumps(diagnostics, separators=(",", ":")),
+        )
+        logger.warning("CP-SAT response stats:\n%s", solver.response_stats())
         return 409, {
             "version": API_VERSION,
             "status": status_name,
