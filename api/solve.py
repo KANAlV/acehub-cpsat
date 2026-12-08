@@ -255,6 +255,9 @@ def _solve(payload):
                 "id": entry["id"],
                 "sectionCode": entry["sectionCode"],
                 "subjectId": entry["subjectId"],
+                "teacherId": entry["teacherId"],
+                "durationMinutes": duration,
+                "sectionConflictGroups": entry.get("sectionConflictGroups", []),
                 "candidateCount": len(entry["candidates"]),
                 "availableCandidates": available_candidate_count,
             }
@@ -315,6 +318,12 @@ def _solve(payload):
             "version": API_VERSION,
             "status": status_name,
             "assignments": [],
+            "entryDiagnostics": {
+                "entries": entry_candidate_diagnostics,
+                "zeroAvailableEntries": zero_candidate_entries,
+                "mostConstrainedEntries": most_constrained_entries,
+                "availabilityFilteredCandidates": availability_filtered_candidate_count,
+            },
         }
 
     assignments = []
