@@ -14,6 +14,8 @@ API_VERSION = 1
 MAX_ENTRIES = 400
 MAX_CANDIDATES = 30_000
 MAX_CANDIDATES_PER_ENTRY = 128
+MAX_SECTION_CONFLICT_GROUPS = 64
+MAX_SECTION_CONFLICT_GROUP_ID_LENGTH = 512
 MAX_REQUEST_BYTES = 4 * 1024 * 1024
 MAX_SOLVE_SECONDS = 1 * 60
 DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday")
@@ -51,6 +53,20 @@ def _validate_request(payload):
             value = entry.get(field)
             if not isinstance(value, str) or not value or len(value) > 128:
                 raise RequestError(f"Invalid {field}.")
+
+        section_conflict_groups = entry.get("sectionConflictGroups", [])
+        if (
+            not isinstance(section_conflict_groups, list)
+            or len(section_conflict_groups) > MAX_SECTION_CONFLICT_GROUPS
+            or any(
+                not isinstance(group_id, str)
+                or not group_id
+                or len(group_id) > MAX_SECTION_CONFLICT_GROUP_ID_LENGTH
+                for group_id in section_conflict_groups
+            )
+            or len(set(section_conflict_groups)) != len(section_conflict_groups)
+        ):
+            raise RequestError("Invalid sectionConflictGroups.")
 
         teacher_id = entry.get("teacherId")
         if teacher_id is not None and (
@@ -195,6 +211,7 @@ def _solve(payload):
     )
     model = cp_model.CpModel()
     intervals_by_section = {}
+    intervals_by_section_conflict_group = {}
     intervals_by_teacher = {}
     intervals_by_room = {}
     candidate_literals = {}
@@ -223,6 +240,8 @@ def _solve(payload):
                 f"i{entry_index}_c{candidate_index}",
             )
             intervals_by_section.setdefault(entry["sectionCode"], []).append(interval)
+            for group_id in entry.get("sectionConflictGroups", []):
+                intervals_by_section_conflict_group.setdefault(group_id, []).append(interval)
             if entry["teacherId"]:
                 intervals_by_teacher.setdefault(entry["teacherId"], []).append(interval)
             if candidate["roomId"]:
@@ -243,6 +262,7 @@ def _solve(payload):
 
     for resource_intervals in (
         *intervals_by_section.values(),
+        *intervals_by_section_conflict_group.values(),
         *intervals_by_teacher.values(),
         *intervals_by_room.values(),
     ):
