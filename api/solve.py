@@ -6,7 +6,6 @@ import time
 
 from ortools.sat.python import cp_model
 
-
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
@@ -179,6 +178,71 @@ def _validate_teacher_availability(payload, entries):
     return availability
 
 
+def _validate_room_type_by_room_id(payload):
+    room_types = payload.get("roomTypeByRoomId", {})
+    if not isinstance(room_types, dict):
+        raise RequestError("Invalid roomTypeByRoomId.")
+
+    for room_id, room_type in room_types.items():
+        if (
+            not isinstance(room_id, str)
+            or not room_id
+            or len(room_id) > 128
+            or not isinstance(room_type, dict)
+        ):
+            raise RequestError("Invalid room type metadata.")
+        room_type_id = room_type.get("roomTypeId")
+        room_type_name = room_type.get("roomTypeName")
+        if (
+            not isinstance(room_type_id, str)
+            or not room_type_id
+            or len(room_type_id) > 128
+            or not isinstance(room_type_name, str)
+            or not room_type_name
+            or len(room_type_name) > 256
+        ):
+            raise RequestError("Invalid room type metadata fields.")
+
+    return room_types
+
+
+def _build_diagnosis_context(entries, teacher_availability, room_type_by_room_id):
+    room_ids = {
+        candidate["roomId"]
+        for entry in entries
+        for candidate in entry["candidates"]
+        if candidate["roomId"]
+    }
+    return {
+        "version": 1,
+        "entries": [
+            {
+                "id": entry["id"],
+                "sectionCode": entry["sectionCode"],
+                "subjectId": entry["subjectId"],
+                "teacherId": entry["teacherId"],
+                "durationMinutes": entry["durationMinutes"],
+                "sectionConflictGroups": entry.get("sectionConflictGroups", []),
+                "candidates": [
+                    {
+                        "day": candidate["day"],
+                        "startMinute": candidate["startMinute"],
+                        "roomId": candidate["roomId"],
+                    }
+                    for candidate in entry["candidates"]
+                ],
+            }
+            for entry in entries
+        ],
+        "teacherAvailability": teacher_availability,
+        "roomTypeByRoomId": {
+            room_id: room_type_by_room_id[room_id]
+            for room_id in room_ids
+            if room_id in room_type_by_room_id
+        },
+    }
+
+
 def _candidate_is_within_availability(availability_windows, candidate, duration):
     start_minute = candidate["startMinute"]
     end_minute = start_minute + duration
@@ -202,6 +266,7 @@ def _resource_group_summary(resource_groups):
 def _solve(payload):
     entries = _validate_request(payload)
     teacher_availability = _validate_teacher_availability(payload, entries)
+    room_type_by_room_id = _validate_room_type_by_room_id(payload)
     candidate_count = sum(len(entry["candidates"]) for entry in entries)
     logger.info(
         "CP-SAT solve started: entries=%d candidates=%d max_time_seconds=%d",
@@ -318,6 +383,17 @@ def _solve(payload):
             "version": API_VERSION,
             "status": status_name,
             "assignments": [],
+            **(
+                {
+                    "diagnosisContext": _build_diagnosis_context(
+                        entries,
+                        teacher_availability,
+                        room_type_by_room_id,
+                    )
+                }
+                if status == cp_model.INFEASIBLE
+                else {}
+            ),
             "entryDiagnostics": {
                 "entries": entry_candidate_diagnostics,
                 "zeroAvailableEntries": zero_candidate_entries,
@@ -338,6 +414,77 @@ def _solve(payload):
         "status": status_name,
         "assignments": assignments,
         "objective": solver.objective_value,
+    }
+
+
+def _diagnose(payload):
+    from api.infeasibility_diagnosis import diagnose_infeasibility
+
+    if not isinstance(payload, dict) or payload.get("version") != API_VERSION:
+        raise RequestError("Unsupported diagnosis request version.")
+
+    context = payload.get("diagnosisContext")
+    if (
+        not isinstance(context, dict)
+        or not isinstance(context.get("version"), int)
+        or isinstance(context.get("version"), bool)
+        or context["version"] != 1
+    ):
+        raise RequestError("Invalid diagnosisContext version.")
+
+    context_entries = context.get("entries")
+    if not isinstance(context_entries, list) or not context_entries:
+        raise RequestError("Invalid diagnosisContext entries.")
+    entries_for_validation = []
+    for entry in context_entries:
+        if not isinstance(entry, dict):
+            raise RequestError("Invalid diagnosisContext entry.")
+        candidates = entry.get("candidates")
+        if not isinstance(candidates, list):
+            raise RequestError("Invalid diagnosisContext candidates.")
+        candidates_for_validation = []
+        for candidate in candidates:
+            if not isinstance(candidate, dict) or "roomId" not in candidate:
+                raise RequestError("Invalid diagnosisContext candidate.")
+            candidates_for_validation.append(
+                {
+                    "day": candidate.get("day"),
+                    "startMinute": candidate.get("startMinute"),
+                    "roomId": candidate["roomId"],
+                    "roomName": "",
+                    "penalty": 0,
+                }
+            )
+        entries_for_validation.append(
+            {
+                "id": entry.get("id"),
+                "sectionCode": entry.get("sectionCode"),
+                "subjectId": entry.get("subjectId"),
+                "teacherId": entry.get("teacherId"),
+                "durationMinutes": entry.get("durationMinutes"),
+                "sectionConflictGroups": entry.get("sectionConflictGroups", []),
+                "candidates": candidates_for_validation,
+            }
+        )
+
+    diagnosis_payload = {
+        "version": API_VERSION,
+        "entries": entries_for_validation,
+        "teacherAvailability": context.get("teacherAvailability"),
+    }
+    entries = _validate_request(diagnosis_payload)
+    teacher_availability = _validate_teacher_availability(diagnosis_payload, entries)
+    room_type_by_room_id = _validate_room_type_by_room_id(
+        {"roomTypeByRoomId": context.get("roomTypeByRoomId")}
+    )
+    recommendations = diagnose_infeasibility(
+        entries,
+        teacher_availability,
+        room_type_by_room_id,
+    )
+    return 200, {
+        "version": API_VERSION,
+        "recommendations": recommendations,
     }
 
 
@@ -401,7 +548,11 @@ def app(environ, start_response):
     try:
         raw_body = environ["wsgi.input"].read(content_length)
         payload = json.loads(raw_body)
-        status, response = _solve(payload)
+        path = environ.get("PATH_INFO", "").rstrip("/")
+        if path.rsplit("/", 1)[-1] == "diagnose":
+            status, response = _diagnose(payload)
+        else:
+            status, response = _solve(payload)
         return _respond(start_response, status, response)
     except (UnicodeDecodeError, json.JSONDecodeError, RequestError) as error:
         logger.warning("Invalid CP-SAT request: %s", error)
