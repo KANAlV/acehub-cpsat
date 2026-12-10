@@ -10,9 +10,11 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 API_VERSION = 1
-MAX_ENTRIES = 400
+MAX_ENTRIES = 1_000
 MAX_CANDIDATES = 30_000
 MAX_CANDIDATES_PER_ENTRY = 128
+MAX_TEACHER_OPTIONS_PER_ENTRY = 128
+TEACHER_REASSIGNMENT_PENALTY = 100_000_000
 MAX_SECTION_CONFLICT_GROUPS = 64
 MAX_SECTION_CONFLICT_GROUP_ID_LENGTH = 512
 MAX_REQUEST_BYTES = 4 * 1024 * 1024
@@ -34,6 +36,7 @@ def _validate_request(payload):
 
     seen_ids = set()
     candidate_count = 0
+    teacher_options_by_offering = {}
     for entry in entries:
         if not isinstance(entry, dict):
             raise RequestError("Invalid schedule entry.")
@@ -72,6 +75,32 @@ def _validate_request(payload):
             not isinstance(teacher_id, str) or not teacher_id or len(teacher_id) > 128
         ):
             raise RequestError("Invalid teacherId.")
+
+        teacher_options = entry.get("teacherOptions")
+        if teacher_options is not None and (
+            not isinstance(teacher_options, list)
+            or not teacher_options
+            or len(teacher_options) > MAX_TEACHER_OPTIONS_PER_ENTRY
+            or any(
+                not isinstance(option, str) or not option or len(option) > 128
+                for option in teacher_options
+            )
+            or len(set(teacher_options)) != len(teacher_options)
+            or teacher_id not in teacher_options
+        ):
+            raise RequestError("Invalid teacherOptions.")
+
+        offering_key = (entry["sectionCode"], entry["subjectId"])
+        offering_teachers = (teacher_id, tuple(teacher_options or ()))
+        existing_offering_teachers = teacher_options_by_offering.get(offering_key)
+        if (
+            existing_offering_teachers is not None
+            and existing_offering_teachers != offering_teachers
+        ):
+            raise RequestError(
+                "A section subject offering must use consistent teacher options."
+            )
+        teacher_options_by_offering[offering_key] = offering_teachers
 
         duration = entry.get("durationMinutes")
         if (
@@ -125,7 +154,7 @@ def _validate_request(payload):
                 raise RequestError("Duplicate placement candidate.")
             seen_candidates.add(candidate_key)
 
-        candidate_count += len(candidates)
+        candidate_count += len(candidates) * len(teacher_options or [teacher_id])
     if candidate_count > MAX_CANDIDATES:
         raise RequestError("The request exceeds the candidate limit.")
 
@@ -138,7 +167,12 @@ def _validate_teacher_availability(payload, entries):
     if not isinstance(availability, dict):
         raise RequestError("Invalid teacherAvailability.")
 
-    teacher_ids = {entry["teacherId"] for entry in entries if entry["teacherId"]}
+    teacher_ids = {
+        teacher_id
+        for entry in entries
+        for teacher_id in [entry["teacherId"], *entry.get("teacherOptions", [])]
+        if teacher_id
+    }
     if teacher_ids != set(availability):
         raise RequestError("Teacher availability must be provided for every assigned teacher.")
 
@@ -221,6 +255,11 @@ def _build_diagnosis_context(entries, teacher_availability, room_type_by_room_id
                 "sectionCode": entry["sectionCode"],
                 "subjectId": entry["subjectId"],
                 "teacherId": entry["teacherId"],
+                **(
+                    {"teacherOptions": entry["teacherOptions"]}
+                    if entry.get("teacherOptions") is not None
+                    else {}
+                ),
                 "durationMinutes": entry["durationMinutes"],
                 "sectionConflictGroups": entry.get("sectionConflictGroups", []),
                 "candidates": [
@@ -267,7 +306,11 @@ def _solve(payload):
     entries = _validate_request(payload)
     teacher_availability = _validate_teacher_availability(payload, entries)
     room_type_by_room_id = _validate_room_type_by_room_id(payload)
-    candidate_count = sum(len(entry["candidates"]) for entry in entries)
+    candidate_count = sum(
+        len(entry["candidates"])
+        * len(entry.get("teacherOptions") or [entry["teacherId"]])
+        for entry in entries
+    )
     logger.info(
         "CP-SAT solve started: entries=%d candidates=%d max_time_seconds=%d",
         len(entries),
@@ -280,40 +323,138 @@ def _solve(payload):
     intervals_by_teacher = {}
     intervals_by_room = {}
     candidate_literals = {}
+    teacher_choice_literals = {}
     objective_terms = []
     availability_filtered_candidate_count = 0
     entry_candidate_diagnostics = []
+
+    offering_groups = {}
+    for entry in entries:
+        offering_key = (entry["sectionCode"], entry["subjectId"])
+        offering_group = offering_groups.setdefault(
+            offering_key,
+            {
+                "teacherId": entry["teacherId"],
+                "teacherOptions": entry.get("teacherOptions"),
+            },
+        )
+
+    for offering_key, offering_group in offering_groups.items():
+        teacher_options = offering_group["teacherOptions"]
+        if not teacher_options:
+            continue
+        choices = {
+            teacher_id: model.new_bool_var(
+                f"offering_{len(teacher_choice_literals)}_teacher_{teacher_index}"
+            )
+            for teacher_index, teacher_id in enumerate(teacher_options)
+        }
+        model.add_exactly_one(list(choices.values()))
+        for teacher_id, literal in choices.items():
+            if teacher_id != offering_group["teacherId"]:
+                objective_terms.append(TEACHER_REASSIGNMENT_PENALTY * literal)
+        teacher_choice_literals[offering_key] = choices
+
+    flexible_groups_by_subject = {}
+    for offering_key, offering_group in offering_groups.items():
+        if offering_group["teacherOptions"]:
+            flexible_groups_by_subject.setdefault(offering_key[1], []).append(
+                offering_key
+            )
+
+    for subject_id, flexible_offering_keys in flexible_groups_by_subject.items():
+        subject_offering_keys = [
+            offering_key
+            for offering_key in offering_groups
+            if offering_key[1] == subject_id
+        ]
+        original_teacher_counts = {}
+        fixed_teacher_counts = {}
+        for offering_key in subject_offering_keys:
+            offering_group = offering_groups[offering_key]
+            teacher_id = offering_group["teacherId"]
+            if not teacher_id:
+                continue
+            original_teacher_counts[teacher_id] = (
+                original_teacher_counts.get(teacher_id, 0) + 1
+            )
+            if not offering_group["teacherOptions"]:
+                fixed_teacher_counts[teacher_id] = (
+                    fixed_teacher_counts.get(teacher_id, 0) + 1
+                )
+
+        subject_teacher_ids = set(original_teacher_counts)
+        for offering_key in flexible_offering_keys:
+            subject_teacher_ids.update(
+                teacher_choice_literals[offering_key]
+            )
+        for teacher_id in subject_teacher_ids:
+            flexible_assignments = [
+                teacher_choice_literals[offering_key][teacher_id]
+                for offering_key in flexible_offering_keys
+                if teacher_id in teacher_choice_literals[offering_key]
+            ]
+            required_count = original_teacher_counts.get(
+                teacher_id, 0
+            ) - fixed_teacher_counts.get(teacher_id, 0)
+            if flexible_assignments:
+                model.add(sum(flexible_assignments) == required_count)
+            elif required_count:
+                model.add(False)
 
     for entry_index, entry in enumerate(entries):
         literals = []
         available_candidate_count = 0
         duration = entry["durationMinutes"]
+        offering_key = (entry["sectionCode"], entry["subjectId"])
+        candidate_teacher_ids = entry.get("teacherOptions") or [entry["teacherId"]]
         for candidate_index, candidate in enumerate(entry["candidates"]):
-            literal = model.new_bool_var(f"e{entry_index}_c{candidate_index}")
-            if entry["teacherId"] and not _candidate_is_within_availability(
-                teacher_availability[entry["teacherId"]], candidate, duration
-            ):
-                model.add(literal == 0)
-                availability_filtered_candidate_count += 1
-            else:
+            candidate_has_available_teacher = False
+            for teacher_index, teacher_id in enumerate(candidate_teacher_ids):
+                literal = model.new_bool_var(
+                    f"e{entry_index}_c{candidate_index}_t{teacher_index}"
+                )
+                if teacher_id and not _candidate_is_within_availability(
+                    teacher_availability[teacher_id], candidate, duration
+                ):
+                    model.add(literal == 0)
+                    availability_filtered_candidate_count += 1
+                else:
+                    candidate_has_available_teacher = True
+                absolute_start = (
+                    DAYS.index(candidate["day"]) * 24 * 60
+                    + candidate["startMinute"]
+                )
+                interval = model.new_optional_fixed_size_interval_var(
+                    absolute_start,
+                    duration,
+                    literal,
+                    f"i{entry_index}_c{candidate_index}_t{teacher_index}",
+                )
+                intervals_by_section.setdefault(entry["sectionCode"], []).append(
+                    interval
+                )
+                for group_id in entry.get("sectionConflictGroups", []):
+                    intervals_by_section_conflict_group.setdefault(
+                        group_id, []
+                    ).append(interval)
+                if teacher_id:
+                    intervals_by_teacher.setdefault(teacher_id, []).append(interval)
+                if candidate["roomId"]:
+                    intervals_by_room.setdefault(candidate["roomId"], []).append(
+                        interval
+                    )
+                if entry.get("teacherOptions"):
+                    model.add(
+                        literal <= teacher_choice_literals[offering_key][teacher_id]
+                    )
+                literals.append(literal)
+                objective_terms.append(candidate["penalty"] * literal)
+                candidate_literals[(entry_index, candidate_index, teacher_id)] = (
+                    literal
+                )
+            if candidate_has_available_teacher:
                 available_candidate_count += 1
-            absolute_start = DAYS.index(candidate["day"]) * 24 * 60 + candidate["startMinute"]
-            interval = model.new_optional_fixed_size_interval_var(
-                absolute_start,
-                duration,
-                literal,
-                f"i{entry_index}_c{candidate_index}",
-            )
-            intervals_by_section.setdefault(entry["sectionCode"], []).append(interval)
-            for group_id in entry.get("sectionConflictGroups", []):
-                intervals_by_section_conflict_group.setdefault(group_id, []).append(interval)
-            if entry["teacherId"]:
-                intervals_by_teacher.setdefault(entry["teacherId"], []).append(interval)
-            if candidate["roomId"]:
-                intervals_by_room.setdefault(candidate["roomId"], []).append(interval)
-            literals.append(literal)
-            objective_terms.append(candidate["penalty"] * literal)
-            candidate_literals[(entry_index, candidate_index)] = literal
         model.add_exactly_one(literals)
         entry_candidate_diagnostics.append(
             {
@@ -405,9 +546,18 @@ def _solve(payload):
     assignments = []
     for entry_index, entry in enumerate(entries):
         for candidate_index, candidate in enumerate(entry["candidates"]):
-            if solver.value(candidate_literals[(entry_index, candidate_index)]):
-                assignments.append({"id": entry["id"], **candidate})
-                break
+            candidate_teacher_ids = entry.get("teacherOptions") or [entry["teacherId"]]
+            for teacher_id in candidate_teacher_ids:
+                if solver.value(
+                    candidate_literals[(entry_index, candidate_index, teacher_id)]
+                ):
+                    assignments.append(
+                        {"id": entry["id"], "teacherId": teacher_id, **candidate}
+                    )
+                    break
+            else:
+                continue
+            break
 
     return 200, {
         "version": API_VERSION,
@@ -461,6 +611,11 @@ def _diagnose(payload):
                 "sectionCode": entry.get("sectionCode"),
                 "subjectId": entry.get("subjectId"),
                 "teacherId": entry.get("teacherId"),
+                **(
+                    {"teacherOptions": entry["teacherOptions"]}
+                    if entry.get("teacherOptions") is not None
+                    else {}
+                ),
                 "durationMinutes": entry.get("durationMinutes"),
                 "sectionConflictGroups": entry.get("sectionConflictGroups", []),
                 "candidates": candidates_for_validation,
