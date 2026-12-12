@@ -45,7 +45,13 @@ def _solve_relaxed(
         duration = entry["durationMinutes"]
         for candidate_index, candidate in enumerate(entry["candidates"]):
             literal = model.new_bool_var(f"e{entry_index}_c{candidate_index}")
-            if entry["teacherId"] and not _candidate_is_within_availability(
+            eligible_teacher_ids = candidate.get("eligibleTeacherIds")
+            if (
+                eligible_teacher_ids is not None
+                and entry["teacherId"] not in eligible_teacher_ids
+            ):
+                model.add(literal == 0)
+            elif entry["teacherId"] and not _candidate_is_within_availability(
                 teacher_availability[entry["teacherId"]], candidate, duration
             ):
                 model.add(literal == 0)

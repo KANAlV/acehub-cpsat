@@ -29,6 +29,10 @@ class RequestError(ValueError):
 def _validate_request(payload):
     if not isinstance(payload, dict) or payload.get("version") != API_VERSION:
         raise RequestError("Unsupported request version.")
+    if "optimizeTeacherAssignments" in payload and not isinstance(
+        payload["optimizeTeacherAssignments"], bool
+    ):
+        raise RequestError("Invalid optimizeTeacherAssignments.")
 
     entries = payload.get("entries")
     if not isinstance(entries, list) or not entries or len(entries) > MAX_ENTRIES:
@@ -154,6 +158,38 @@ def _validate_request(payload):
                 raise RequestError("Duplicate placement candidate.")
             seen_candidates.add(candidate_key)
 
+            teacher_penalties = candidate.get("teacherPenalties")
+            allowed_teacher_ids = {
+                candidate_teacher_id
+                for candidate_teacher_id in (teacher_options or [teacher_id])
+                if candidate_teacher_id
+            }
+            eligible_teacher_ids = candidate.get("eligibleTeacherIds")
+            if eligible_teacher_ids is not None and (
+                not isinstance(eligible_teacher_ids, list)
+                or any(
+                    not isinstance(candidate_teacher_id, str)
+                    or candidate_teacher_id not in allowed_teacher_ids
+                    for candidate_teacher_id in eligible_teacher_ids
+                )
+                or len(set(eligible_teacher_ids)) != len(eligible_teacher_ids)
+            ):
+                raise RequestError("Invalid candidate eligibleTeacherIds.")
+            if teacher_penalties is not None and (
+                not isinstance(teacher_penalties, dict)
+                or set(teacher_penalties) != allowed_teacher_ids
+                or any(
+                    not isinstance(candidate_teacher_id, str)
+                    or candidate_teacher_id not in allowed_teacher_ids
+                    or not isinstance(penalty, int)
+                    or isinstance(penalty, bool)
+                    or penalty < 0
+                    or penalty > 1_000_000
+                    for candidate_teacher_id, penalty in teacher_penalties.items()
+                )
+            ):
+                raise RequestError("Invalid candidate teacherPenalties.")
+
         candidate_count += len(candidates) * len(teacher_options or [teacher_id])
     if candidate_count > MAX_CANDIDATES:
         raise RequestError("The request exceeds the candidate limit.")
@@ -267,6 +303,11 @@ def _build_diagnosis_context(entries, teacher_availability, room_type_by_room_id
                         "day": candidate["day"],
                         "startMinute": candidate["startMinute"],
                         "roomId": candidate["roomId"],
+                        **(
+                            {"eligibleTeacherIds": candidate["eligibleTeacherIds"]}
+                            if candidate.get("eligibleTeacherIds") is not None
+                            else {}
+                        ),
                     }
                     for candidate in entry["candidates"]
                 ],
@@ -306,6 +347,7 @@ def _solve(payload):
     entries = _validate_request(payload)
     teacher_availability = _validate_teacher_availability(payload, entries)
     room_type_by_room_id = _validate_room_type_by_room_id(payload)
+    optimize_teacher_assignments = payload.get("optimizeTeacherAssignments", False)
     candidate_count = sum(
         len(entry["candidates"])
         * len(entry.get("teacherOptions") or [entry["teacherId"]])
@@ -352,7 +394,14 @@ def _solve(payload):
         model.add_exactly_one(list(choices.values()))
         for teacher_id, literal in choices.items():
             if teacher_id != offering_group["teacherId"]:
-                objective_terms.append(TEACHER_REASSIGNMENT_PENALTY * literal)
+                objective_terms.append(
+                    (
+                        1
+                        if optimize_teacher_assignments
+                        else TEACHER_REASSIGNMENT_PENALTY
+                    )
+                    * literal
+                )
         teacher_choice_literals[offering_key] = choices
 
     flexible_groups_by_subject = {}
@@ -414,7 +463,13 @@ def _solve(payload):
                 literal = model.new_bool_var(
                     f"e{entry_index}_c{candidate_index}_t{teacher_index}"
                 )
-                if teacher_id and not _candidate_is_within_availability(
+                eligible_teacher_ids = candidate.get("eligibleTeacherIds")
+                if (
+                    eligible_teacher_ids is not None
+                    and teacher_id not in eligible_teacher_ids
+                ):
+                    model.add(literal == 0)
+                elif teacher_id and not _candidate_is_within_availability(
                     teacher_availability[teacher_id], candidate, duration
                 ):
                     model.add(literal == 0)
@@ -449,7 +504,10 @@ def _solve(payload):
                         literal <= teacher_choice_literals[offering_key][teacher_id]
                     )
                 literals.append(literal)
-                objective_terms.append(candidate["penalty"] * literal)
+                candidate_penalty = candidate["penalty"] + candidate.get(
+                    "teacherPenalties", {}
+                ).get(teacher_id, 0)
+                objective_terms.append(candidate_penalty * literal)
                 candidate_literals[(entry_index, candidate_index, teacher_id)] = (
                     literal
                 )
@@ -603,6 +661,11 @@ def _diagnose(payload):
                     "roomId": candidate["roomId"],
                     "roomName": "",
                     "penalty": 0,
+                    **(
+                        {"eligibleTeacherIds": candidate["eligibleTeacherIds"]}
+                        if candidate.get("eligibleTeacherIds") is not None
+                        else {}
+                    ),
                 }
             )
         entries_for_validation.append(
