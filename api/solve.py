@@ -1,9 +1,12 @@
+import gzip
 import hmac
+import io
 import json
 import logging
 import os
 import random
 import time
+import zlib
 
 from ortools.sat.python import cp_model
 
@@ -21,6 +24,7 @@ TEACHER_REASSIGNMENT_PENALTY = 100_000_000
 MAX_SECTION_CONFLICT_GROUPS = 64
 MAX_SECTION_CONFLICT_GROUP_ID_LENGTH = 512
 MAX_REQUEST_BYTES = 10 * 1024 * 1024
+MAX_COMPRESSED_REQUEST_BYTES = 4 * 1024 * 1024
 MAX_SOLVE_SECONDS = 1 * 60
 PHASE_SOLVE_SECONDS = {0: 60, 1: 90, 2: 4 * 60, 3: 4 * 60, 4: 30, 5: 90, 6: 90}
 PHASE_ONE_SEED_REPAIR_SECONDS = 10
@@ -3391,6 +3395,19 @@ def _respond(start_response, status, payload, extra_headers=()):
     return [body]
 
 
+def _decode_request_body(raw_body, content_encoding):
+    if content_encoding in ("", "identity"):
+        return raw_body
+    if content_encoding != "gzip":
+        raise RequestError("Unsupported request content encoding.")
+
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(raw_body), mode="rb") as stream:
+            return stream.read(MAX_REQUEST_BYTES + 1)
+    except (OSError, EOFError, zlib.error) as error:
+        raise RequestError("The gzip request body is invalid.") from error
+
+
 def app(environ, start_response):
     method = environ.get("REQUEST_METHOD", "")
     if method == "GET":
@@ -3423,11 +3440,29 @@ def app(environ, start_response):
         return _respond(start_response, 411, {"error": "Content-Length is required."})
     if content_length <= 0:
         return _respond(start_response, 400, {"error": "Request body is required."})
-    if content_length > MAX_REQUEST_BYTES:
+    content_encoding = environ.get("HTTP_CONTENT_ENCODING", "identity")
+    content_encoding = content_encoding.strip().lower()
+    if content_encoding not in ("", "identity", "gzip"):
+        return _respond(
+            start_response,
+            400,
+            {"error": "Unsupported request content encoding."},
+        )
+    max_body_bytes = (
+        MAX_COMPRESSED_REQUEST_BYTES
+        if content_encoding == "gzip"
+        else MAX_REQUEST_BYTES
+    )
+    if content_length > max_body_bytes:
         return _respond(start_response, 413, {"error": "Request body is too large."})
 
     try:
         raw_body = environ["wsgi.input"].read(content_length)
+        if len(raw_body) != content_length:
+            return _respond(start_response, 400, {"error": "Incomplete request body."})
+        raw_body = _decode_request_body(raw_body, content_encoding)
+        if len(raw_body) > MAX_REQUEST_BYTES:
+            return _respond(start_response, 413, {"error": "Request body is too large."})
         payload = json.loads(raw_body)
         path = environ.get("PATH_INFO", "").rstrip("/")
         if path.rsplit("/", 1)[-1] == "diagnose":
