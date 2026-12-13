@@ -2,6 +2,7 @@ import hmac
 import json
 import logging
 import os
+import random
 import time
 
 from ortools.sat.python import cp_model
@@ -21,10 +22,23 @@ MAX_SECTION_CONFLICT_GROUPS = 64
 MAX_SECTION_CONFLICT_GROUP_ID_LENGTH = 512
 MAX_REQUEST_BYTES = 10 * 1024 * 1024
 MAX_SOLVE_SECONDS = 1 * 60
-PHASE_SOLVE_SECONDS = {0: 60, 1: 90, 2: 4 * 60, 3: 4 * 60}
+PHASE_SOLVE_SECONDS = {0: 60, 1: 90, 2: 4 * 60, 3: 4 * 60, 4: 30, 5: 90, 6: 90}
 PHASE_ONE_SEED_REPAIR_SECONDS = 10
 PHASE_ONE_SEED_REPAIR_MAX_ROUNDS = 5
 PHASE_ONE_SEED_REPAIR_ROUND_SECONDS = 3
+BREAK_PERIOD_OVERLAP_PENALTY_PER_MINUTE = 1
+BREAK_PERIOD_OVERLAP_ENTRY_PENALTY = MAX_ENTRIES * 24 * 60 + 1
+ROOM_PREFERENCE_MISS_PENALTY = 1
+TEACHER_TIME_PREFERENCE_MISS_PENALTY = 1
+TEACHER_ROOM_PREFERENCE_MISS_PENALTY = 1
+TEACHER_PREFERENCE_SLOT_COLLISION_PENALTY = 1
+PHASE_SIX_YEAR_ROOM_PREFERENCE_MISS_PENALTY = 1_000_000_000
+PHASE_FIVE_BREAK_OVERLAP_PENALTY_PER_MINUTE = MAX_ENTRIES + 1
+PHASE_FIVE_BREAK_OVERLAP_ENTRY_PENALTY = (
+    MAX_ENTRIES * 24 * 60 * PHASE_FIVE_BREAK_OVERLAP_PENALTY_PER_MINUTE
+    + MAX_ENTRIES
+    + 1
+)
 DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday")
 WEEKDAYS = DAYS[:5]
 TEACHER_EMPLOYMENT_CATEGORIES = {
@@ -48,6 +62,8 @@ class _FeasibleSolutionSnapshot(cp_model.CpSolverSolutionCallback):
             room_pool=None,
             stop_on_first_valid=False,
             phase=0,
+            break_periods=None,
+            year_room_preference_ids_by_entry=None,
     ):
         super().__init__()
         self.candidate_literals = candidate_literals
@@ -57,10 +73,17 @@ class _FeasibleSolutionSnapshot(cp_model.CpSolverSolutionCallback):
         self.room_pool = room_pool
         self.stop_on_first_valid = stop_on_first_valid
         self.phase = phase
+        self.break_periods = break_periods or []
+        self.year_room_preference_ids_by_entry = {
+            entry_id: set(room_ids)
+            for entry_id, room_ids in (year_room_preference_ids_by_entry or {}).items()
+            if room_ids
+        }
         self.selected_candidates = ()
         self.selected_rooms = ()
         self.saved_objective = None
         self.solution_count = 0
+        self.stopped_on_all_year_room_preferences = False
 
     def on_solution_callback(self):
         selected_candidates = tuple(
@@ -74,7 +97,7 @@ class _FeasibleSolutionSnapshot(cp_model.CpSolverSolutionCallback):
             if self.boolean_value(literal)
         )
 
-        if self.stop_on_first_valid:
+        if self.entries is not None:
             rooms_by_id = {room["roomId"]: room for room in self.room_pool or []}
             selected_rooms_by_entry = dict(selected_rooms)
             assignments = []
@@ -105,20 +128,49 @@ class _FeasibleSolutionSnapshot(cp_model.CpSolverSolutionCallback):
             if len(assignments) != len(self.entries):
                 return
             issues = _validate_solution_assignments(
-                self.entries, assignments, self.room_pool, self.phase
+                self.entries,
+                assignments,
+                self.room_pool,
+                self.phase,
+                self.break_periods,
             )
             if any(issues.values()):
                 return
 
+        objective = self.objective_value if self.has_objective else None
+        all_year_room_preferences_met = False
+        if self.phase in (5, 6) and self.year_room_preference_ids_by_entry:
+            room_by_entry = {
+                assignment["id"]: assignment.get("roomId")
+                for assignment in assignments
+            }
+            all_year_room_preferences_met = all(
+                room_by_entry.get(entry_id) in preferred_room_ids
+                for entry_id, preferred_room_ids
+                in self.year_room_preference_ids_by_entry.items()
+            )
+        if (
+                self.has_objective
+                and self.saved_objective is not None
+                and objective >= self.saved_objective
+                and not all_year_room_preferences_met
+        ):
+            return
+
         self.selected_candidates = selected_candidates
         self.selected_rooms = selected_rooms
-        self.saved_objective = self.objective_value if self.has_objective else None
+        self.saved_objective = objective
         self.solution_count += 1
-        if self.stop_on_first_valid:
+        if all_year_room_preferences_met:
+            self.stopped_on_all_year_room_preferences = True
+            self.stop_search()
+        elif self.stop_on_first_valid:
             self.stop_search()
 
 
-def _validate_solution_assignments(entries, assignments, room_pool, phase=0):
+def _validate_solution_assignments(
+        entries, assignments, room_pool, phase=0, break_periods=None
+):
     issues = {
         "incompleteEntries": [],
         "invalidAssignments": [],
@@ -126,7 +178,7 @@ def _validate_solution_assignments(entries, assignments, room_pool, phase=0):
         "teacherConflicts": [],
         "roomConflicts": [],
     }
-    if phase == 3:
+    if phase in (3, 4, 5, 6):
         issues["shsWindowViolations"] = []
     entries_by_id = {entry["id"]: entry for entry in entries}
     if len(assignments) != len(entries):
@@ -171,13 +223,12 @@ def _validate_solution_assignments(entries, assignments, room_pool, phase=0):
                 f"{entry['id']} was assigned a placement not present in its candidates."
             )
 
-        if phase == 3 and entry.get("isShs") and not _candidate_is_within_shs_window(
+        if phase in (3, 4, 5) and entry.get("isShs") and not _candidate_is_within_shs_window(
             assignment, entry["durationMinutes"]
         ):
             issues["shsWindowViolations"].append(
                 f"{entry['id']} must be scheduled Monday-Friday between 07:00 and 18:00."
             )
-
         room_id = assignment.get("roomId")
         if room_pool is not None:
             selected_room = rooms_by_id.get(room_id)
@@ -284,16 +335,211 @@ def _validate_room_pool(payload):
     return rooms
 
 
+def _validate_break_periods(payload, phase):
+    if phase not in (4, 5, 6):
+        if "breakPeriods" in payload:
+            raise RequestError("Break periods are only supported in phases 4 through 6.")
+        return []
+
+    break_periods = payload.get("breakPeriods")
+    if not isinstance(break_periods, list) or len(break_periods) > 512:
+        raise RequestError(f"Phase {phase} requires a valid breakPeriods list.")
+
+    validated = []
+    for break_period in break_periods:
+        if not isinstance(break_period, dict):
+            raise RequestError("Invalid break period.")
+        day_of_week = break_period.get("dayOfWeek")
+        start_minute = break_period.get("startMinute")
+        end_minute = break_period.get("endMinute")
+        if (
+                not isinstance(day_of_week, int)
+                or isinstance(day_of_week, bool)
+                or day_of_week < 0
+                or day_of_week > 7
+                or not isinstance(start_minute, int)
+                or isinstance(start_minute, bool)
+                or start_minute < 0
+                or start_minute >= 24 * 60
+                or not isinstance(end_minute, int)
+                or isinstance(end_minute, bool)
+                or end_minute <= start_minute
+                or end_minute > 24 * 60
+        ):
+            raise RequestError("Invalid break period fields.")
+        validated.append(
+            {
+                "dayOfWeek": day_of_week,
+                "startMinute": start_minute,
+                "endMinute": end_minute,
+            }
+        )
+    return validated
+
+
+def _validate_year_room_preference_ids_by_entry(payload, phase, entries, room_pool):
+    field = "yearRoomPreferenceIdsByEntry"
+    if phase not in (5, 6):
+        if field in payload:
+            raise RequestError("Year room preferences are only supported in phases 5 and 6.")
+        return {}
+
+    preferences = payload.get(field, {})
+    if not isinstance(preferences, dict):
+        raise RequestError("Phase 5 requires valid yearRoomPreferenceIdsByEntry.")
+
+    entries_by_id = {entry["id"]: entry for entry in entries}
+    entry_ids = set(entries_by_id)
+    room_ids = {room["roomId"] for room in room_pool or []}
+    if not room_ids:
+        room_ids = {
+            candidate.get("roomId")
+            for entry in entries
+            for candidate in entry["candidates"]
+            if candidate.get("roomId")
+        }
+    if len(preferences) > len(entry_ids):
+        raise RequestError("Invalid yearRoomPreferenceIdsByEntry.")
+
+    validated = {}
+    for entry_id, preferred_room_ids in preferences.items():
+        if (
+            not isinstance(entry_id, str)
+            or not entry_id
+            or len(entry_id) > 256
+            or entry_id not in entry_ids
+            or entries_by_id[entry_id].get("componentType") != "LECTURE"
+            or not isinstance(preferred_room_ids, list)
+            or len(preferred_room_ids) > MAX_ROOMS
+            or any(not isinstance(room_id, str) for room_id in preferred_room_ids)
+            or any(
+                not isinstance(room_id, str)
+                or not room_id
+                or len(room_id) > 128
+                or room_id not in room_ids
+                for room_id in preferred_room_ids
+            )
+            or len(set(preferred_room_ids)) != len(preferred_room_ids)
+        ):
+            raise RequestError("Invalid yearRoomPreferenceIdsByEntry.")
+        validated[entry_id] = set(preferred_room_ids)
+
+    return validated
+
+
+def _validate_teacher_preferences_by_entry(payload, phase, entries, room_pool):
+    field = "teacherPreferencesByEntry"
+    if phase != 6:
+        if field in payload:
+            raise RequestError("Teacher preferences are only supported in phase 6.")
+        return {}
+
+    preferences = payload.get(field, {})
+    if not isinstance(preferences, dict) or len(preferences) > len(entries):
+        raise RequestError("Phase 6 requires valid teacherPreferencesByEntry.")
+
+    entries_by_id = {entry["id"]: entry for entry in entries}
+    room_ids = {room["roomId"] for room in room_pool or []}
+    if not room_ids:
+        room_ids = {
+            candidate.get("roomId")
+            for entry in entries
+            for candidate in entry["candidates"]
+            if candidate.get("roomId")
+        }
+    validated = {}
+    for entry_id, preferences_by_teacher in preferences.items():
+        entry = entries_by_id.get(entry_id) if isinstance(entry_id, str) else None
+        teacher_ids = set()
+        if entry:
+            teacher_ids.update(entry.get("teacherOptions") or [])
+            if entry.get("teacherId"):
+                teacher_ids.add(entry["teacherId"])
+        if (
+            entry is None
+            or not isinstance(preferences_by_teacher, dict)
+            or not preferences_by_teacher
+            or len(preferences_by_teacher) > MAX_TEACHER_OPTIONS_PER_ENTRY
+        ):
+            raise RequestError("Invalid teacherPreferencesByEntry.")
+
+        validated_entry = {}
+        for teacher_id, teacher_preferences in preferences_by_teacher.items():
+            preferred_room_ids = (
+                teacher_preferences.get("preferredRoomIds")
+                if isinstance(teacher_preferences, dict)
+                else None
+            )
+            preferred_time_windows = (
+                teacher_preferences.get("preferredTimeWindows")
+                if isinstance(teacher_preferences, dict)
+                else None
+            )
+            if (
+                teacher_id not in teacher_ids
+                or not isinstance(teacher_preferences, dict)
+                or set(teacher_preferences)
+                != {"preferredRoomIds", "preferredTimeWindows"}
+                or not isinstance(preferred_room_ids, list)
+                or len(preferred_room_ids) > MAX_ROOMS
+                or any(not isinstance(room_id, str) for room_id in preferred_room_ids)
+                or len(set(preferred_room_ids)) != len(preferred_room_ids)
+                or any(
+                    not isinstance(room_id, str)
+                    or not room_id
+                    or len(room_id) > 128
+                    or room_id not in room_ids
+                    for room_id in preferred_room_ids
+                )
+                or not isinstance(preferred_time_windows, list)
+                or len(preferred_time_windows) > 128
+                or any(
+                    not isinstance(window, dict)
+                    or set(window) != {"day", "startMinute", "endMinute"}
+                    or window.get("day") not in DAYS
+                    or not isinstance(window.get("startMinute"), int)
+                    or isinstance(window.get("startMinute"), bool)
+                    or window["startMinute"] < 0
+                    or window["startMinute"] >= 24 * 60
+                    or not isinstance(window.get("endMinute"), int)
+                    or isinstance(window.get("endMinute"), bool)
+                    or window["endMinute"] <= window["startMinute"]
+                    or window["endMinute"] > 24 * 60
+                    for window in preferred_time_windows
+                )
+                or (not preferred_room_ids and not preferred_time_windows)
+            ):
+                raise RequestError("Invalid teacherPreferencesByEntry.")
+
+            validated_entry[teacher_id] = {
+                "preferredRoomIds": set(preferred_room_ids),
+                "preferredTimeWindows": [
+                    {
+                        "day": window["day"],
+                        "startMinute": window["startMinute"],
+                        "endMinute": window["endMinute"],
+                    }
+                    for window in preferred_time_windows
+                ],
+            }
+        validated[entry_id] = validated_entry
+
+    return validated
+
+
 def _validate_request(payload):
     if not isinstance(payload, dict) or payload.get("version") != API_VERSION:
         raise RequestError("Unsupported request version.")
     room_pool = _validate_room_pool(payload)
     phase = payload.get("phase", 0)
-    if not isinstance(phase, int) or isinstance(phase, bool) or phase not in (0, 1, 2, 3):
+    if not isinstance(phase, int) or isinstance(phase, bool) or phase not in (0, 1, 2, 3, 4, 5, 6):
         raise RequestError("Invalid phase.")
     overlap_only = payload.get("overlapOnly", False)
     if not isinstance(overlap_only, bool):
         raise RequestError("Invalid overlapOnly.")
+    if phase in (4, 5, 6) and (not overlap_only or room_pool is None):
+        raise RequestError(f"Phase {phase} requires overlap-only mode and room inventory.")
+    break_periods = _validate_break_periods(payload, phase)
     if "optimizeTeacherAssignments" in payload and not isinstance(
             payload["optimizeTeacherAssignments"], bool
     ):
@@ -347,6 +593,13 @@ def _validate_request(payload):
         is_shs = entry.get("isShs", False)
         if not isinstance(is_shs, bool):
             raise RequestError("Invalid isShs.")
+
+        component_type = entry.get("componentType")
+        if component_type is not None and component_type not in (
+            "LECTURE",
+            "LABORATORY",
+        ):
+            raise RequestError("Invalid componentType.")
 
         required_room_type_id = entry.get("requiredRoomTypeId")
         if required_room_type_id is not None and (
@@ -526,8 +779,9 @@ def _validate_request(payload):
     if not overlap_only:
         _validate_teacher_availability(payload, entries)
         _validate_teacher_employment_categories(payload, entries)
-    elif phase in (1, 2, 3):
+    elif phase in (1, 2, 3, 4, 5):
         _validate_teacher_employment_categories(payload, entries)
+    _validate_year_room_preference_ids_by_entry(payload, phase, entries, room_pool)
     return entries
 
 
@@ -792,12 +1046,12 @@ def _candidate_is_within_phase_constraints(
         duration,
         is_shs=False,
 ):
-    if phase == 3 and is_shs and not _candidate_is_within_shs_window(
+    if phase >= 3 and is_shs and not _candidate_is_within_shs_window(
         candidate, duration
     ):
         return False
     if (
-            phase not in (1, 2, 3)
+            phase < 1
             or not teacher_id
             or teacher_employment_categories.get(teacher_id) != "full_time"
     ):
@@ -808,6 +1062,91 @@ def _candidate_is_within_phase_constraints(
             candidate["day"] in WEEKDAYS
             and start_minute >= 7 * 60
             and end_minute <= 18 * 60
+    )
+
+
+def _candidate_during_break_period(candidate, duration, break_periods):
+    day = candidate.get("day")
+    if day not in DAYS:
+        return False
+    day_of_week = DAYS.index(day) + 1
+    start_minute = candidate.get("startMinute")
+    if not isinstance(start_minute, int) or isinstance(start_minute, bool):
+        return False
+    end_minute = start_minute + duration
+    return any(
+        (
+            break_period["dayOfWeek"] == 0
+            or break_period["dayOfWeek"] == day_of_week
+            or (break_period["dayOfWeek"] == 7 and day_of_week <= 5)
+        )
+        and start_minute < break_period["endMinute"]
+        and end_minute > break_period["startMinute"]
+        for break_period in break_periods
+    )
+
+
+def _candidate_break_overlap_minutes(candidate, duration, break_periods):
+    day = candidate.get("day")
+    if day not in DAYS:
+        return 0
+    day_of_week = DAYS.index(day) + 1
+    start_minute = candidate.get("startMinute")
+    if not isinstance(start_minute, int) or isinstance(start_minute, bool):
+        return 0
+
+    end_minute = start_minute + duration
+    overlaps = sorted(
+        (
+            max(start_minute, break_period["startMinute"]),
+            min(end_minute, break_period["endMinute"]),
+        )
+        for break_period in break_periods
+        if (
+            break_period["dayOfWeek"] == 0
+            or break_period["dayOfWeek"] == day_of_week
+            or (break_period["dayOfWeek"] == 7 and day_of_week <= 5)
+        )
+        and start_minute < break_period["endMinute"]
+        and end_minute > break_period["startMinute"]
+    )
+
+    total_overlap = 0
+    merged_start = None
+    merged_end = None
+    for overlap_start, overlap_end in overlaps:
+        if merged_end is None or overlap_start > merged_end:
+            if merged_start is not None:
+                total_overlap += merged_end - merged_start
+            merged_start, merged_end = overlap_start, overlap_end
+        else:
+            merged_end = max(merged_end, overlap_end)
+    if merged_start is not None:
+        total_overlap += merged_end - merged_start
+    return total_overlap
+
+
+def _candidate_break_objective_cost(candidate, duration, break_periods):
+    overlap_minutes = _candidate_break_overlap_minutes(
+        candidate, duration, break_periods
+    )
+    if overlap_minutes == 0:
+        return 0
+    return (
+        BREAK_PERIOD_OVERLAP_ENTRY_PENALTY
+        + BREAK_PERIOD_OVERLAP_PENALTY_PER_MINUTE * overlap_minutes
+    )
+
+
+def _candidate_phase_five_break_objective_cost(candidate, duration, break_periods):
+    overlap_minutes = _candidate_break_overlap_minutes(
+        candidate, duration, break_periods
+    )
+    if overlap_minutes == 0:
+        return 0
+    return (
+        PHASE_FIVE_BREAK_OVERLAP_ENTRY_PENALTY
+        + PHASE_FIVE_BREAK_OVERLAP_PENALTY_PER_MINUTE * overlap_minutes
     )
 
 
@@ -985,7 +1324,11 @@ def _run_capacity_prechecks(
                 ] = candidate
         candidates_by_entry_teacher.append(valid_candidates_by_teacher)
         if not usable_candidates:
-            if phase == 3 and entry.get("isShs"):
+            if phase == 4:
+                issues.append(
+                    f"Entry {entry['id']} has no candidate placement after Phase 4 break-period and SHS-window filtering."
+                )
+            elif phase == 3 and entry.get("isShs"):
                 issues.append(
                     f"Entry {entry['id']} has no candidate placement within the Phase 3 SHS window (Monday-Friday, 07:00-18:00)."
                 )
@@ -1149,6 +1492,14 @@ def _run_capacity_prechecks(
 def _solve(payload):
     request_entries = _validate_request(payload)
     room_pool = _validate_room_pool(payload)
+    phase = payload.get("phase", 0)
+    break_periods = _validate_break_periods(payload, phase)
+    year_room_preference_ids_by_entry = _validate_year_room_preference_ids_by_entry(
+        payload, phase, request_entries, room_pool
+    )
+    teacher_preferences_by_entry = _validate_teacher_preferences_by_entry(
+        payload, phase, request_entries, room_pool
+    )
     candidate_count = _count_expanded_candidates(request_entries, room_pool)
     if room_pool is None and candidate_count > MAX_EXPANDED_CANDIDATES:
         raise RequestError(
@@ -1159,7 +1510,6 @@ def _solve(payload):
         if room_pool is not None
         else _expand_room_pool_candidates(request_entries, None)
     )
-    phase = payload.get("phase", 0)
     overlap_only = payload.get("overlapOnly", False)
     solve_time_limit_seconds = (
         MAX_SOLVE_SECONDS
@@ -1184,6 +1534,11 @@ def _solve(payload):
     phase_three_feasibility_first = (
         phase == 3 and overlap_only and room_pool is not None
     )
+    phase_four_soft_break_optimization = (
+        phase == 4 and overlap_only and room_pool is not None
+    )
+    phase_five_soft_preference_optimization = phase in (5, 6)
+    phase_six_teacher_preference_optimization = phase == 6
     feasibility_first = (
             phase_one_feasibility_first
             or phase_two_feasibility_first
@@ -1200,17 +1555,17 @@ def _solve(payload):
     room_type_by_room_id = (
         {} if overlap_only else _validate_room_type_by_room_id(payload)
     )
-    if overlap_only and phase == 3 and room_pool is None:
+    if overlap_only and phase in (3, 4, 5, 6) and room_pool is None:
         return 400, {
             "version": API_VERSION,
-            "error": "Phase 3 requires the room inventory.",
+            "error": f"Phase {phase} requires the room inventory.",
         }
-    if overlap_only and phase in (2, 3):
+    if overlap_only and phase in (2, 3, 4, 5, 6):
         room_type_by_room_id = _validate_room_type_by_room_id(payload)
     optimize_teacher_assignments = payload.get("optimizeTeacherAssignments", False)
 
     # Optional diagnostics/tuning flags.
-    # seedHints: set to false to run phases 1/2 without hinting their seed times.
+    # seedHints: set to false to run incremental phases without seed hints.
     seed_hints_enabled = payload.get("seedHints", True)
     if not isinstance(seed_hints_enabled, bool):
         raise RequestError("Invalid seedHints.")
@@ -1303,15 +1658,18 @@ def _solve(payload):
         )
 
     logger.info(
-        "CP-SAT solve started: phase=%d entries=%d candidate_placements=%d max_time_seconds=%d feasibility_first=%s seed_hints=%s repair_hint=%s log_search_progress=%s",
+        "CP-SAT solve started: phase=%d entries=%d candidate_placements=%d max_time_seconds=%d feasibility_first=%s break_overlap_optimization=%s room_preference_optimization=%s seed_hints=%s repair_hint=%s log_search_progress=%s break_periods=%d",
         phase,
         len(entries),
         candidate_count,
         solve_time_limit_seconds,
         feasibility_first,
-        seed_hints_enabled and phase in (1, 2, 3),
-        seed_hints_enabled and phase in (1, 2, 3),
+        phase_four_soft_break_optimization,
+        phase_five_soft_preference_optimization,
+        seed_hints_enabled and phase in (1, 2, 3, 4, 5),
+        False,
         log_search_progress,
+        len(break_periods),
     )
     model = cp_model.CpModel()
     intervals_by_section = {}
@@ -1363,6 +1721,8 @@ def _solve(payload):
             if (
                     teacher_id != offering_group["teacherId"]
                     and not feasibility_first
+                    and not phase_four_soft_break_optimization
+                    and not phase_five_soft_preference_optimization
             ):
                 objective_terms.append(
                     (
@@ -1492,7 +1852,21 @@ def _solve(payload):
                     candidate_penalty = candidate["penalty"] + candidate.get(
                         "teacherPenalties", {}
                     ).get(teacher_id, 0)
-                    if not feasibility_first:
+                    if phase_four_soft_break_optimization:
+                        break_objective_cost = _candidate_break_objective_cost(
+                            candidate, duration, break_periods
+                        )
+                        if break_objective_cost:
+                            objective_terms.append(break_objective_cost * literal)
+                    elif phase_five_soft_preference_optimization:
+                        break_objective_cost = (
+                            _candidate_phase_five_break_objective_cost(
+                                candidate, duration, break_periods
+                            )
+                        )
+                        if break_objective_cost:
+                            objective_terms.append(break_objective_cost * literal)
+                    elif not feasibility_first:
                         objective_terms.append(candidate_penalty * literal)
 
                 if candidate_literals_for_time:
@@ -1523,6 +1897,8 @@ def _solve(payload):
                         phase_one_feasibility_first
                         or phase_two_feasibility_first
                         or phase_three_feasibility_first
+                        or phase_four_soft_break_optimization
+                        or phase_five_soft_preference_optimization
                     )
                     and seed_hints_enabled
                     and exact_seed_candidates
@@ -1701,13 +2077,29 @@ def _solve(payload):
                     f"room_i{entry_index}_r{room_index}",
                 )
                 intervals_by_room.setdefault(room["roomId"], []).append(interval)
+                if phase_five_soft_preference_optimization:
+                    year_preferred_room_ids = (
+                        year_room_preference_ids_by_entry.get(entry["id"], set())
+                    )
+                    if (
+                        year_preferred_room_ids
+                        and room["roomId"] not in year_preferred_room_ids
+                    ):
+                        objective_terms.append(
+                            ROOM_PREFERENCE_MISS_PENALTY * room_literal
+                        )
 
             if entry_room_literals:
                 model.add_exactly_one(entry_room_literals)
             else:
                 model.add(False)
 
-            if not feasibility_first and len(preferred_room_ids) == 1:
+            if (
+                    not feasibility_first
+                    and not phase_four_soft_break_optimization
+                    and not phase_five_soft_preference_optimization
+                    and len(preferred_room_ids) == 1
+            ):
                 preferred_room_id = next(iter(preferred_room_ids))
                 room_penalties = {
                     min(1_000_000, candidate["penalty"] + 5)
@@ -1741,7 +2133,11 @@ def _solve(payload):
                             model.add(conjunction <= room_literal)
                             model.add(conjunction >= time_literal + room_literal - 1)
                             objective_terms.append(room_penalty * conjunction)
-            elif not feasibility_first:
+            elif (
+                not feasibility_first
+                and not phase_four_soft_break_optimization
+                and not phase_five_soft_preference_optimization
+            ):
                 for candidate, time_literal in selected_time_literals:
                     room_penalty = (
                             min(1_000_000, candidate["penalty"] + 5)
@@ -1850,7 +2246,13 @@ def _solve(payload):
                 candidate_penalty = candidate["penalty"] + candidate.get(
                     "teacherPenalties", {}
                 ).get(teacher_id, 0)
-                if not feasibility_first:
+                if phase_four_soft_break_optimization:
+                    break_objective_cost = _candidate_break_objective_cost(
+                        candidate, duration, break_periods
+                    )
+                    if break_objective_cost:
+                        objective_terms.append(break_objective_cost * literal)
+                elif not feasibility_first:
                     objective_terms.append(candidate_penalty * literal)
                 candidate_literals[(entry_index, candidate_index, teacher_id)] = (
                     literal
@@ -1925,9 +2327,8 @@ def _solve(payload):
         solver.parameters.max_time_in_seconds = time_limit
         solver.parameters.num_search_workers = worker_count
         solver.parameters.random_seed = 17
-        if seed_hints_enabled and phase in (1, 2, 3):
-            solver.parameters.repair_hint = True
-            solver.parameters.hint_conflict_limit = 1000
+        # OR-Tools 9.15 can abort in an LNS worker when repair_hint is enabled.
+        # Keep the regular model hints; do not invoke its hint-repair heuristic.
         if log_search_progress:
             solver.parameters.log_search_progress = True
         if room_pool is not None:
@@ -1945,6 +2346,7 @@ def _solve(payload):
             or phase_three_feasibility_first
         ),
         phase=phase,
+        break_periods=break_periods,
     )
     solve_started = time.monotonic()
     seed_repair_attempted = (
@@ -2069,13 +2471,20 @@ def _solve(payload):
     if status == cp_model.UNKNOWN and has_saved_incumbent:
         status_name = "FEASIBLE"
     logger.info(
-        "CP-SAT solve finished: status=%s elapsed_seconds=%.3f branches=%d search_conflicts=%d stopped_on_first_valid_schedule=%s seed_hint_entries=%d seed_hint_variables=%d seed_repair_attempted=%s seed_repair_rounds=%d seed_repair_locked_entries=%d seed_repair_released_assumptions=%d seed_repair_released_entries=%d",
+        "CP-SAT solve finished: status=%s elapsed_seconds=%.3f branches=%d search_conflicts=%d stopped_on_first_valid_schedule=%s best_break_objective=%s seed_hint_entries=%d seed_hint_variables=%d seed_repair_attempted=%s seed_repair_rounds=%d seed_repair_locked_entries=%d seed_repair_released_assumptions=%d seed_repair_released_entries=%d",
         status_name,
         elapsed_seconds,
         solver.num_branches,
         solver.num_conflicts,
-        (phase_zero_feasibility_first or phase_one_feasibility_first)
+        (
+            phase_zero_feasibility_first
+            or phase_one_feasibility_first
+            or phase_three_feasibility_first
+        )
         and has_saved_incumbent,
+        incumbent.saved_objective
+        if phase_four_soft_break_optimization and has_saved_incumbent
+        else None,
         seed_hint_entry_count,
         seed_hint_variable_count,
         seed_repair_attempted,
@@ -2221,7 +2630,7 @@ def _solve(payload):
             )
 
     solution_issues = _validate_solution_assignments(
-        entries, assignments, room_pool, phase
+        entries, assignments, room_pool, phase, break_periods
     )
     if any(solution_issues.values()):
         logger.error(
@@ -2238,11 +2647,70 @@ def _solve(payload):
             "validationIssues": solution_issues,
         }
 
+    break_overlap_entry_count = 0
+    break_overlap_minutes = 0
+    if phase_four_soft_break_optimization or phase_five_soft_preference_optimization:
+        entries_by_id = {entry["id"]: entry for entry in entries}
+        for assignment in assignments:
+            entry = entries_by_id[assignment["id"]]
+            overlap_minutes = _candidate_break_overlap_minutes(
+                assignment,
+                entry["durationMinutes"],
+                break_periods,
+            )
+            if overlap_minutes:
+                break_overlap_entry_count += 1
+                break_overlap_minutes += overlap_minutes
+        logger.info(
+            "CP-SAT Phase %d saved schedule break metrics: overlapping_entries=%d total_overlap_minutes=%d",
+            phase,
+            break_overlap_entry_count,
+            break_overlap_minutes,
+        )
+
+    year_room_preference_matches = 0
+    year_room_preference_misses = 0
+    if phase_five_soft_preference_optimization:
+        for assignment in assignments:
+            preferred_room_ids = year_room_preference_ids_by_entry.get(
+                assignment["id"], set()
+            )
+            if not preferred_room_ids:
+                continue
+            if assignment.get("roomId") in preferred_room_ids:
+                year_room_preference_matches += 1
+            else:
+                year_room_preference_misses += 1
+        logger.info(
+            "CP-SAT Phase 5 saved schedule year-room preference metrics: matching_entries=%d nonmatching_entries=%d",
+            year_room_preference_matches,
+            year_room_preference_misses,
+        )
+
     return 200, {
         "version": API_VERSION,
         "status": status_name,
         "assignments": assignments,
         "objective": incumbent.saved_objective,
+        **(
+            {
+                "breakPeriodOverlapEntries": break_overlap_entry_count,
+                "breakPeriodOverlapMinutes": int(
+                    break_overlap_minutes
+                )
+            }
+            if phase_four_soft_break_optimization
+            or phase_five_soft_preference_optimization
+            else {}
+        ),
+        **(
+            {
+                "yearRoomPreferenceMatches": year_room_preference_matches,
+                "yearRoomPreferenceMisses": year_room_preference_misses,
+            }
+            if phase_five_soft_preference_optimization
+            else {}
+        ),
     }
 
 
