@@ -5,10 +5,13 @@ import json
 import logging
 import os
 import random
+import re
 import time
+import uuid
 import zlib
 
 from ortools.sat.python import cp_model
+from api.staged_entries import StagedEntryReadError, read_staged_entries
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -53,6 +56,10 @@ TEACHER_EMPLOYMENT_CATEGORIES = {
 
 
 class RequestError(ValueError):
+    pass
+
+
+class StagedEntryFetchError(RuntimeError):
     pass
 
 
@@ -541,8 +548,10 @@ def _validate_request(payload):
     overlap_only = payload.get("overlapOnly", False)
     if not isinstance(overlap_only, bool):
         raise RequestError("Invalid overlapOnly.")
-    if phase in (4, 5, 6) and (not overlap_only or room_pool is None):
-        raise RequestError(f"Phase {phase} requires overlap-only mode and room inventory.")
+    if phase in (4, 5, 6) and overlap_only and room_pool is None:
+        raise RequestError(
+            f"Phase {phase} in overlap-only mode requires room inventory."
+        )
     break_periods = _validate_break_periods(payload, phase)
     if "optimizeTeacherAssignments" in payload and not isinstance(
             payload["optimizeTeacherAssignments"], bool
@@ -3382,7 +3391,7 @@ def _respond(start_response, status, payload, extra_headers=()):
         409: "409 Conflict",
         411: "411 Length Required",
         413: "413 Payload Too Large",
-        500: "500 Internal Server Error",
+        502: "502 Bad Gateway",
         503: "503 Service Unavailable",
     }[status]
     headers = [
@@ -3406,6 +3415,48 @@ def _decode_request_body(raw_body, content_encoding):
             return stream.read(MAX_REQUEST_BYTES + 1)
     except (OSError, EOFError, zlib.error) as error:
         raise RequestError("The gzip request body is invalid.") from error
+
+
+def _resolve_staged_entries(payload):
+    if not isinstance(payload, dict):
+        return payload
+
+    has_request_id = "solverRequestId" in payload
+    has_entries_url = "entriesUrl" in payload
+    if not has_request_id and not has_entries_url:
+        return payload
+    if not has_request_id or has_entries_url or "entries" in payload:
+        raise RequestError(
+            "A staged-entry request requires solverRequestId only; entries and "
+            "entriesUrl must not be included."
+        )
+
+    solver_request_id = payload.get("solverRequestId")
+    if (
+        not isinstance(solver_request_id, str)
+        or not re.fullmatch(
+            r"[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+            solver_request_id,
+            re.IGNORECASE,
+        )
+        or str(uuid.UUID(solver_request_id)) != solver_request_id.lower()
+    ):
+        raise RequestError("Invalid staged-entry request identifiers.")
+
+    try:
+        entries = read_staged_entries(solver_request_id)
+    except StagedEntryReadError as error:
+        raise StagedEntryFetchError("Failed to read staged schedule entries.") from error
+    if not isinstance(entries, list) or not entries:
+        raise StagedEntryFetchError("No staged schedule entries were found.")
+
+    resolved_payload = {
+        key: value
+        for key, value in payload.items()
+        if key != "solverRequestId"
+    }
+    resolved_payload["entries"] = entries
+    return resolved_payload
 
 
 def app(environ, start_response):
@@ -3464,6 +3515,7 @@ def app(environ, start_response):
         if len(raw_body) > MAX_REQUEST_BYTES:
             return _respond(start_response, 413, {"error": "Request body is too large."})
         payload = json.loads(raw_body)
+        payload = _resolve_staged_entries(payload)
         path = environ.get("PATH_INFO", "").rstrip("/")
         if path.rsplit("/", 1)[-1] == "diagnose":
             status, response = _diagnose(payload)
@@ -3473,6 +3525,13 @@ def app(environ, start_response):
     except (UnicodeDecodeError, json.JSONDecodeError, RequestError) as error:
         logger.warning("Invalid CP-SAT request: %s", error)
         return _respond(start_response, 400, {"error": str(error)})
+    except StagedEntryFetchError as error:
+        logger.exception("Staged CP-SAT entries could not be loaded: %s", error)
+        return _respond(
+            start_response,
+            502,
+            {"error": "Failed to load staged schedule entries."},
+        )
     except Exception:
         logger.exception("CP-SAT request failed unexpectedly")
         return _respond(start_response, 503, {"error": "CP-SAT could not complete the request."})
